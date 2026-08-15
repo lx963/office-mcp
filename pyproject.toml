@@ -1,0 +1,51 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "office-mcp"
+version = "0.1.0"
+description = "A safe local MCP server for automating Microsoft Word through Windows COM."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Office MCP contributors" }]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Win32 (MS Windows)",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+  "mcp[cli]>=2,<3",
+  "pydantic>=2.10,<3",
+  "pywin32>=308; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+test = [
+  "pytest>=8.3",
+  "pytest-asyncio>=0.25",
+  "pytest-cov>=6",
+]
+
+[project.scripts]
+office-mcp = "office_mcp.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/office_mcp"]
+
+[tool.pytest.ini_options]
+addopts = "-q"
+testpaths = ["tests"]
+markers = [
+  "integration: requires an interactive Windows session with Microsoft Word installed",
+]
+
+[tool.coverage.run]
+source = ["office_mcp"]
+branch = true
+
