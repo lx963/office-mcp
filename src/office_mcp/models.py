@@ -15,6 +15,10 @@ class WordStatus(ContractModel):
     supported_platform: bool
     word_registered: bool
     word_running: bool
+    word_provider: Literal["wps", "microsoft_word"] | None = None
+    available_word_providers: list[Literal["wps", "microsoft_word"]] = Field(
+        default_factory=list
+    )
     word_version: str | None = None
     office_product: str | None = None
     office_platform: str | None = None
@@ -379,4 +383,3 @@ class CloseResult(ContractModel):
 class UndoResult(ContractModel):
     document: DocumentRef
     undone_batch_id: str
-

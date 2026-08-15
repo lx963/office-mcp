@@ -4,6 +4,7 @@ import asyncio
 import threading
 
 from office_mcp.word_service import WordService
+from office_mcp.powerpoint_service import PowerPointService
 
 
 class FakeBackend:
@@ -37,3 +38,12 @@ def test_word_service_serializes_calls_on_sta_worker() -> None:
 
     asyncio.run(run())
 
+
+def test_powerpoint_service_uses_the_same_sta_worker_contract() -> None:
+    service = PowerPointService(FakeBackend)
+    try:
+        value, worker_thread = service.call_sync("identify", value=42)
+        assert value == 42
+        assert worker_thread != threading.get_ident()
+    finally:
+        service.close()

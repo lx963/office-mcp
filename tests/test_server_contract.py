@@ -22,7 +22,24 @@ async def test_server_exposes_expected_tools() -> None:
         "word_export_pdf",
         "word_close_document",
         "word_undo_last_batch",
+        "powerpoint_status",
+        "powerpoint_list_presentations",
+        "powerpoint_open_presentation",
+        "powerpoint_create_presentation",
+        "powerpoint_read_presentation",
+        "powerpoint_inspect_design",
+        "powerpoint_find",
+        "powerpoint_apply_edits",
+        "powerpoint_render_slides",
+        "powerpoint_save_presentation",
+        "powerpoint_export_pdf",
+        "powerpoint_close_presentation",
     }
     assert by_name["word_status"].annotations.read_only_hint is True
     assert by_name["word_save_document"].annotations.destructive_hint is True
     assert "snapshot_token" in by_name["word_apply_edits"].input_schema["properties"]
+    assert by_name["powerpoint_status"].annotations.read_only_hint is True
+    assert by_name["powerpoint_apply_edits"].annotations.destructive_hint is True
+    assert "snapshot_token" in by_name["powerpoint_apply_edits"].input_schema["properties"]
+    edit_schema = by_name["powerpoint_apply_edits"].input_schema["properties"]["edits"]
+    assert "items" in edit_schema

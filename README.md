@@ -1,17 +1,19 @@
 # Office MCP
 
-一个通过 Windows COM 自动化 Microsoft Word 的本地 MCP Server。
+一个通过 Windows COM 自动化 WPS Writer、Microsoft Word 和 PowerPoint 的本地 MCP Server。
 
 ```text
-LLM / MCP Host → stdio → Office MCP → Python STA worker → pywin32 COM → Word
+LLM / MCP Host → stdio → Office MCP ┬→ Word STA worker → WPS Writer / Word COM
+                                    └→ PowerPoint STA worker → PowerPoint / Excel COM
 ```
 
-首版只支持 Word。它能够操作当前活动文档或调用方明确传入的绝对路径，并提供结构化分页读取、可撤销批量编辑、高级排版、保存和 PDF 导出。
+WPS Writer 与 Word 共用结构化分页读取、可撤销批量编辑、高级排版、保存和 PDF 导出能力。PowerPoint 支持从零创建或打开演示文稿，并操作母版/版式、幻灯片、形状、连接线、文本、图片、表格、图表及其嵌入式 Excel 数据、备注、切换效果和动画；同时支持保存、PDF 导出及逐页图片渲染。
 
 ## 运行要求
 
 - Windows 10/11 的交互式桌面会话
-- Microsoft Word 2016 或更高版本
+- WPS Writer 12.x、Microsoft Word 2016+ 和/或 PowerPoint 2016+
+- 编辑图表数据时需要安装 Microsoft Excel
 - Python 3.11+
 - 不支持 Windows Service、服务器 Session 0 或无人登录的 Office 自动化
 
@@ -22,27 +24,27 @@ LLM / MCP Host → stdio → Office MCP → Python STA worker → pywin32 COM �
 ```powershell
 cd F:\Codex_Project\office-mcp
 uv tool install --editable ".[test]"
-office-mcp doctor
+office-mcp doctor --app all
 ```
 
 开发模式：
 
 ```powershell
 uv sync --extra test
-uv run office-mcp doctor
+uv run office-mcp doctor --app all
 uv run office-mcp serve
 ```
 
-`serve` 使用 stdio。不要把普通日志或调试 `print` 写到 stdout；项目日志固定输出到 stderr。
+`doctor --app` 可选 `word`、`powerpoint` 或 `all`，默认仍为 `word`。`serve` 使用 stdio；项目日志固定输出到 stderr，不会污染 MCP 协议帧。
 
 ## MCP Host 配置
 
-安装为工具后，任何支持 stdio 的 MCP Host 都可以使用相同的进程配置：
+安装为工具后：
 
 ```json
 {
   "mcpServers": {
-    "office-word": {
+    "office-mcp": {
       "command": "office-mcp",
       "args": ["serve"]
     }
@@ -55,7 +57,7 @@ uv run office-mcp serve
 ```json
 {
   "mcpServers": {
-    "office-word": {
+    "office-mcp": {
       "command": "uv",
       "args": ["--directory", "F:\\Codex_Project\\office-mcp", "run", "office-mcp", "serve"]
     }
@@ -63,59 +65,87 @@ uv run office-mcp serve
 }
 ```
 
-## 推荐调用流程
+## PowerPoint 推荐调用流程
 
-1. `word_status` 检查 Word 是否可用。
-2. 使用 `word_list_documents`、`word_open_document` 或 `word_create_document` 获取 `document_id`。
-3. 使用 `word_read_document` 分页读取结构，保存返回的 `snapshot_token` 和定位器。
-4. 用 `word_apply_edits(dry_run=true)` 预览批量操作。
-5. 使用相同快照正式执行；删除或替换内容时传 `confirm_destructive=true`。
-6. 用 `word_save_document` 保存，用 `word_export_pdf` 导出。
-7. 关闭未保存文档时明确选择 `save` 或 `discard`。
+1. `powerpoint_status` 检查 PowerPoint、Excel 及功能能力。
+2. 使用 `powerpoint_list_presentations`、`powerpoint_open_presentation` 或 `powerpoint_create_presentation` 获取 `presentation_id`。
+3. 使用 `powerpoint_read_presentation` 分页读取结构和最新 `snapshot_token`；需要母版/版式 ID 时调用 `powerpoint_inspect_design`。
+4. 用 `powerpoint_apply_edits(dry_run=true)` 校验最多 100 个强类型操作。
+5. 使用同一快照正式执行；删除、替换、分组等操作需传 `confirm_destructive=true`。
+6. 用 `powerpoint_save_presentation` 保存，用 `powerpoint_export_pdf` 导出 PDF，或用 `powerpoint_render_slides` 渲染 PNG/JPG。
+7. `powerpoint_close_presentation` 必须明确处理未保存修改。
 
-所有修改默认合并为一个 Word 撤销记录，但不会自动保存。若用户在可见 Word 窗口中改动了文档，旧快照或定位器会被拒绝。
+PowerPoint 批次支持 `client_id`：同一批中先创建幻灯片或形状，后续操作即可用 `client_slide` / `client_shape` 引用它。PowerPoint 没有对外暴露撤销工具；失败批次会尝试内部回滚，若无法确认完全回滚，会返回 `partial_apply` 错误并报告已执行的操作数。
 
-## `word_apply_edits` 操作类型
+### PowerPoint 操作类型
 
-- `insert_text`、`replace_text`、`delete_range`
-- `format_text`、`format_paragraph`
-- `insert_table`、`set_table_cell`、`format_table`
-- `insert_image`、`insert_hyperlink`
-- `set_header_footer`、`insert_break`、`set_page_layout`
-- `insert_toc`、`update_toc`
-- `add_note`、`insert_field`、`insert_caption`、`update_fields`
+- 演示文稿：`set_page_setup`、`set_presentation_properties`、`apply_template`
+- 幻灯片：`add_slide`、`duplicate_slide`、`delete_slide`、`move_slide`、`set_slide_hidden`、`set_slide_background`、`set_slide_layout`、`set_slide_transition`、`set_speaker_notes`
+- 节与版式：`add_section`、`rename_section`、`delete_section`、`add_layout`、`duplicate_layout`、`rename_layout`、`delete_layout`
+- 创建对象：`add_textbox`、`add_shape`、`add_connector`、`add_image`、`add_table`、`add_chart`
+- 形状与文字：删除、复制、移动缩放、名称、替代文本、填充、线条、文本与段落格式、文本框、层级、组合/取消组合、超链接
+- 表格：单元格编辑、合并、拆分和整体格式
+- 图表：数据与图表类型、标题、图例、数据标签和坐标轴标题
+- 动画：添加、更新、删除和排序
 
-定位目标支持文档开头、文档结尾、当前选区、读取结果中的范围定位器，以及指定序号的查找结果。
+不开放 SmartArt、音视频、OLE、VBA 或任意 COM 调用。
 
-### 示例：在文档末尾插入标题和正文
+### 示例：创建幻灯片并添加标题和图表
 
 ```json
 {
-  "document_id": "doc_...",
+  "presentation_id": "ppt_...",
   "snapshot_token": "...",
   "edits": [
     {
-      "type": "insert_text",
-      "target": {"type": "document_end"},
-      "text": "项目总结\r正文内容\r",
-      "mode": "replace"
+      "type": "add_slide",
+      "client_id": "overview",
+      "name": "Overview"
+    },
+    {
+      "type": "add_textbox",
+      "canvas": {"kind": "slide", "slide": {"type": "client_slide", "client_id": "overview"}},
+      "client_id": "title",
+      "geometry": {"left": 60, "top": 30, "width": 840, "height": 80},
+      "text": "季度业务概览",
+      "text_format": {"font_size": 32, "bold": true, "color_hex": "#17365D"}
+    },
+    {
+      "type": "add_chart",
+      "canvas": {"kind": "slide", "slide": {"type": "client_slide", "client_id": "overview"}},
+      "client_id": "sales_chart",
+      "geometry": {"left": 100, "top": 150, "width": 760, "height": 320},
+      "chart_type": "column_clustered",
+      "data": {
+        "categories": ["Q1", "Q2", "Q3"],
+        "series": [{"name": "销售额", "values": [120, 158, 191]}]
+      },
+      "title": "季度销售额"
     }
   ]
 }
 ```
 
-批次中的所有定位目标都相对于批次开始时的快照解析。若要继续格式化刚插入的标题，应读取新快照或调用 `word_find`，再提交第二个编辑批次。
+## Word / WPS Writer 推荐调用流程
 
-Word 样式名称会随 Office 显示语言变化，例如中文 Word 常用 `标题 1`，英文 Word 常用 `Heading 1`。
+1. `word_status` 检查选中的 Writer Provider。
+2. 列出、打开或创建文档，获取 `document_id`。
+3. `word_read_document` 分页读取，并保存 `snapshot_token` 和定位器。
+4. `word_apply_edits(dry_run=true)` 预览，再使用同一快照正式执行。
+5. `word_save_document` 保存，`word_export_pdf` 导出，最后显式关闭。
+
+`word_*` 工具在 WPS Writer 与 Microsoft Word 中保持同一契约。WPS Writer 已注册时始终优先；仅在 WPS 未注册时使用 Microsoft Word。若 WPS 已注册但启动失败，服务器会报告错误而不会静默切换应用。
+
+编辑批次默认合并为一个撤销记录，并可通过 `word_undo_last_batch` 在没有外部改动时安全撤销。
 
 ## 安全边界
 
 - 文件参数必须是明确的绝对本地路径；拒绝相对路径、URL 和 UNC 路径。
-- 程序化打开文档时临时强制禁用宏自动运行。
+- 程序化打开 Office 文件时临时强制禁用自动化宏。
 - 不暴露 VBA、任意 COM 方法或任意域代码。
 - 超链接只允许 `http`、`https` 和 `mailto`。
 - 覆盖文件、删除/替换内容以及丢弃未保存修改需要显式确认。
-- 服务器不会退出附加到的用户 Word 实例，也不会静默丢弃未保存文档。
+- 服务器不会退出附加到的用户 Office 实例，也不会静默丢弃未保存内容。
 
 ## 测试
 
@@ -123,9 +153,11 @@ Word 样式名称会随 Office 显示语言变化，例如中文 Word 常用 `�
 uv run pytest
 ```
 
-真实 Word 集成测试默认跳过。明确允许启动 Word 后运行：
+真实 Office 集成测试默认跳过。明确允许自动化对应应用后运行：
 
 ```powershell
 $env:OFFICE_MCP_RUN_WORD_TESTS="1"
+$env:OFFICE_MCP_RUN_WPS_TESTS="1"
+$env:OFFICE_MCP_RUN_POWERPOINT_TESTS="1"
 uv run pytest -m integration
 ```

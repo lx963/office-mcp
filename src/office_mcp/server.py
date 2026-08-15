@@ -1,4 +1,4 @@
-"""MCP v2 tool surface for Microsoft Word."""
+"""MCP v2 tool surface for WPS Writer, Microsoft Word, and PowerPoint."""
 
 from __future__ import annotations
 
@@ -22,20 +22,37 @@ from .models import (
     UndoResult,
     WordStatus,
 )
+from .powerpoint_models import (
+    DesignSnapshot,
+    PowerPointApplyEditsResult,
+    PowerPointEditOperation,
+    PowerPointFindResult,
+    PowerPointStatus,
+    PresentationCloseResult,
+    PresentationExportResult,
+    PresentationList,
+    PresentationRef,
+    PresentationSaveResult,
+    PresentationSnapshot,
+    RenderSlidesResult,
+)
+from .powerpoint_service import PowerPointService
 from .word_service import WordService
 
 LOGGER = logging.getLogger(__name__)
 
 mcp = MCPServer(
-    "office-word",
+    "office-mcp",
     instructions=(
-        "Control the user's local Microsoft Word application. Read a document before editing it, "
-        "pass the returned snapshot_token to word_apply_edits, use dry_run for destructive edits, "
-        "and never claim a file was saved unless word_save_document succeeded. Paths must be "
-        "explicit absolute local Windows paths."
+        "Control the user's local WPS Writer, Microsoft Word, and PowerPoint applications. Read a document or "
+        "presentation before editing it and pass the latest snapshot_token to the matching apply "
+        "tool. Use dry_run and explicit destructive confirmation where required. Never claim an "
+        "output was saved unless the matching save, export, or render tool succeeded. Paths must "
+        "be explicit absolute local Windows paths."
     ),
 )
 service = WordService()
+powerpoint_service = PowerPointService()
 
 READ_ONLY = ToolAnnotations(
     readOnlyHint=True,
@@ -66,10 +83,20 @@ async def _call(method: str, /, **kwargs: Any) -> Any:
         raise ValueError(str(exc)) from exc
 
 
+async def _call_powerpoint(method: str, /, **kwargs: Any) -> Any:
+    try:
+        return await powerpoint_service.call(method, **kwargs)
+    except OfficeMCPError as exc:
+        raise ValueError(str(exc)) from exc
+
+
 @mcp.tool(
     name="word_status",
-    title="Check Microsoft Word",
-    description="Check Word installation, COM registration, running state, and active document.",
+    title="Check Word or WPS Writer",
+    description=(
+        "Check WPS Writer and Microsoft Word COM registration, selected provider, running state, "
+        "and active document. WPS Writer has priority when both providers are installed."
+    ),
     annotations=READ_ONLY,
 )
 async def word_status() -> WordStatus:
@@ -78,8 +105,8 @@ async def word_status() -> WordStatus:
 
 @mcp.tool(
     name="word_list_documents",
-    title="List open Word documents",
-    description="List documents in the attached Word instance and return session document IDs.",
+    title="List open Word-compatible documents",
+    description="List documents in the selected Writer instance and return session document IDs.",
     annotations=READ_ONLY,
 )
 async def word_list_documents() -> DocumentList:
@@ -88,7 +115,7 @@ async def word_list_documents() -> DocumentList:
 
 @mcp.tool(
     name="word_open_document",
-    title="Open a Word document",
+    title="Open a Word-compatible document",
     description=(
         "Open an explicitly supplied absolute local path with macros disabled. "
         "Reuses the document if it is already open."
@@ -101,8 +128,8 @@ async def word_open_document(path: str, read_only: bool = False) -> DocumentRef:
 
 @mcp.tool(
     name="word_create_document",
-    title="Create a Word document",
-    description="Create a visible unsaved Word document, optionally from an absolute template path.",
+    title="Create a Word-compatible document",
+    description="Create a visible unsaved document, optionally from an absolute template path.",
     annotations=WRITE_UNDOABLE,
 )
 async def word_create_document(template_path: str | None = None) -> DocumentRef:
@@ -111,7 +138,7 @@ async def word_create_document(template_path: str | None = None) -> DocumentRef:
 
 @mcp.tool(
     name="word_read_document",
-    title="Read Word document structure",
+    title="Read Word-compatible document structure",
     description=(
         "Read a document as paginated logical blocks. Use next_cursor to continue. "
         "Supported include categories: paragraphs, tables, images, sections, "
@@ -136,7 +163,7 @@ async def word_read_document(
 
 @mcp.tool(
     name="word_find",
-    title="Find text in Word",
+    title="Find text in a Word-compatible document",
     description="Find text in the main document story and return guarded range locators.",
     annotations=READ_ONLY,
 )
@@ -163,7 +190,7 @@ async def word_find(
 
 @mcp.tool(
     name="word_apply_edits",
-    title="Apply a Word edit batch",
+    title="Apply a Word-compatible edit batch",
     description=(
         "Validate and apply up to 100 typed Word edits as one undo record. "
         "The snapshot_token must come from the latest document result. Deletion and replacement "
@@ -190,7 +217,7 @@ async def word_apply_edits(
 
 @mcp.tool(
     name="word_save_document",
-    title="Save a Word document",
+    title="Save a Word-compatible document",
     description=(
         "Save as DOCX, DOCM, DOC, or RTF. Existing files, including the document's current file, "
         "require confirm_overwrite=true."
@@ -212,7 +239,7 @@ async def word_save_document(
 
 @mcp.tool(
     name="word_export_pdf",
-    title="Export Word document to PDF",
+    title="Export Word-compatible document to PDF",
     description="Export to an absolute local PDF path. Existing output requires confirmation.",
     annotations=WRITE_DESTRUCTIVE,
 )
@@ -231,7 +258,7 @@ async def word_export_pdf(
 
 @mcp.tool(
     name="word_close_document",
-    title="Close a Word document",
+    title="Close a Word-compatible document",
     description=(
         "Close a document. disposition is require_clean, save, or discard. "
         "Saving or discarding unsaved changes requires confirm_destructive=true."
@@ -273,6 +300,227 @@ async def word_undo_last_batch(
     )
 
 
+@mcp.tool(
+    name="powerpoint_status",
+    title="Check Microsoft PowerPoint",
+    description="Check PowerPoint and Excel registration, running state, version, and capabilities.",
+    annotations=READ_ONLY,
+)
+async def powerpoint_status() -> PowerPointStatus:
+    return await _call_powerpoint("status")
+
+
+@mcp.tool(
+    name="powerpoint_list_presentations",
+    title="List open PowerPoint presentations",
+    description="List presentations in the attached PowerPoint instance with stable session IDs.",
+    annotations=READ_ONLY,
+)
+async def powerpoint_list_presentations() -> PresentationList:
+    return await _call_powerpoint("list_presentations")
+
+
+@mcp.tool(
+    name="powerpoint_open_presentation",
+    title="Open a PowerPoint presentation",
+    description="Open an absolute local PowerPoint path with automation macros disabled.",
+    annotations=WRITE_UNDOABLE,
+)
+async def powerpoint_open_presentation(path: str, read_only: bool = False) -> PresentationRef:
+    return await _call_powerpoint("open_presentation", path=path, read_only=read_only)
+
+
+@mcp.tool(
+    name="powerpoint_create_presentation",
+    title="Create a PowerPoint presentation",
+    description="Create a visible blank 16:9 presentation or a new presentation from a template.",
+    annotations=WRITE_UNDOABLE,
+)
+async def powerpoint_create_presentation(template_path: str | None = None) -> PresentationRef:
+    return await _call_powerpoint("create_presentation", template_path=template_path)
+
+
+@mcp.tool(
+    name="powerpoint_read_presentation",
+    title="Read PowerPoint presentation structure",
+    description=(
+        "Read paginated slides and their shapes, text, tables, charts, notes, transitions, and "
+        "animations. The result includes the snapshot token required for editing."
+    ),
+    annotations=READ_ONLY,
+)
+async def powerpoint_read_presentation(
+    presentation_id: str = "active",
+    cursor: str | None = None,
+    limit: int = 20,
+    include: list[str] | None = None,
+) -> PresentationSnapshot:
+    return await _call_powerpoint(
+        "read_presentation",
+        presentation_id=presentation_id,
+        cursor=cursor,
+        limit=limit,
+        include=include,
+    )
+
+
+@mcp.tool(
+    name="powerpoint_inspect_design",
+    title="Inspect PowerPoint masters and layouts",
+    description="Inspect designs, slide masters, custom layouts, and their editable shapes.",
+    annotations=READ_ONLY,
+)
+async def powerpoint_inspect_design(presentation_id: str = "active") -> DesignSnapshot:
+    return await _call_powerpoint("inspect_design", presentation_id=presentation_id)
+
+
+@mcp.tool(
+    name="powerpoint_find",
+    title="Find text in PowerPoint",
+    description="Find text across slides, notes, masters, and custom layouts with guarded locators.",
+    annotations=READ_ONLY,
+)
+async def powerpoint_find(
+    query: str,
+    presentation_id: str = "active",
+    scopes: list[str] | None = None,
+    match_case: bool = False,
+    whole_word: bool = False,
+    cursor: str | None = None,
+    limit: int = 50,
+) -> PowerPointFindResult:
+    return await _call_powerpoint(
+        "find",
+        presentation_id=presentation_id,
+        query=query,
+        scopes=scopes,
+        match_case=match_case,
+        whole_word=whole_word,
+        cursor=cursor,
+        limit=limit,
+    )
+
+
+@mcp.tool(
+    name="powerpoint_apply_edits",
+    title="Apply a PowerPoint edit batch",
+    description=(
+        "Validate and apply up to 100 typed edits against the latest snapshot. Supports slides, "
+        "masters/layouts, shapes, connectors, text, images, tables, charts, notes, transitions, "
+        "and animations. Failed batches are rolled back internally when PowerPoint permits it."
+    ),
+    annotations=WRITE_DESTRUCTIVE,
+)
+async def powerpoint_apply_edits(
+    snapshot_token: str,
+    edits: list[PowerPointEditOperation],
+    presentation_id: str = "active",
+    dry_run: bool = False,
+    confirm_destructive: bool = False,
+) -> PowerPointApplyEditsResult:
+    return await _call_powerpoint(
+        "apply_edits",
+        presentation_id=presentation_id,
+        snapshot_token=snapshot_token,
+        edits=edits,
+        dry_run=dry_run,
+        confirm_destructive=confirm_destructive,
+    )
+
+
+@mcp.tool(
+    name="powerpoint_render_slides",
+    title="Render PowerPoint slides",
+    description="Render selected or all slides as PNG or JPG files in an existing local directory.",
+    annotations=WRITE_DESTRUCTIVE,
+)
+async def powerpoint_render_slides(
+    output_dir: str,
+    presentation_id: str = "active",
+    slide_ids: list[int] | None = None,
+    image_format: str = "png",
+    width_px: int = 1600,
+    height_px: int | None = None,
+    confirm_overwrite: bool = False,
+) -> RenderSlidesResult:
+    return await _call_powerpoint(
+        "render_slides",
+        presentation_id=presentation_id,
+        output_dir=output_dir,
+        slide_ids=slide_ids,
+        image_format=image_format,
+        width_px=width_px,
+        height_px=height_px,
+        confirm_overwrite=confirm_overwrite,
+    )
+
+
+@mcp.tool(
+    name="powerpoint_save_presentation",
+    title="Save a PowerPoint presentation",
+    description="Save PPT/PPTX/PPTM/POT/PPS variants, optionally embedding TrueType fonts.",
+    annotations=WRITE_DESTRUCTIVE,
+)
+async def powerpoint_save_presentation(
+    presentation_id: str = "active",
+    path: str | None = None,
+    embed_fonts: bool = False,
+    confirm_overwrite: bool = False,
+) -> PresentationSaveResult:
+    return await _call_powerpoint(
+        "save_presentation",
+        presentation_id=presentation_id,
+        path=path,
+        embed_fonts=embed_fonts,
+        confirm_overwrite=confirm_overwrite,
+    )
+
+
+@mcp.tool(
+    name="powerpoint_export_pdf",
+    title="Export PowerPoint to PDF",
+    description="Export slides, notes, outline, or handouts to an absolute local PDF path.",
+    annotations=WRITE_DESTRUCTIVE,
+)
+async def powerpoint_export_pdf(
+    output_path: str,
+    presentation_id: str = "active",
+    output_type: str = "slides",
+    include_hidden: bool = False,
+    start_slide: int | None = None,
+    end_slide: int | None = None,
+    confirm_overwrite: bool = False,
+) -> PresentationExportResult:
+    return await _call_powerpoint(
+        "export_pdf",
+        presentation_id=presentation_id,
+        output_path=output_path,
+        output_type=output_type,
+        include_hidden=include_hidden,
+        start_slide=start_slide,
+        end_slide=end_slide,
+        confirm_overwrite=confirm_overwrite,
+    )
+
+
+@mcp.tool(
+    name="powerpoint_close_presentation",
+    title="Close a PowerPoint presentation",
+    description="Close with require_clean, save, or explicitly confirmed discard semantics.",
+    annotations=WRITE_DESTRUCTIVE,
+)
+async def powerpoint_close_presentation(
+    presentation_id: str = "active",
+    disposition: str = "require_clean",
+    confirm_destructive: bool = False,
+) -> PresentationCloseResult:
+    return await _call_powerpoint(
+        "close_presentation",
+        presentation_id=presentation_id,
+        disposition=disposition,
+        confirm_destructive=confirm_destructive,
+    )
+
+
 def run_stdio() -> None:
     mcp.run(transport="stdio")
-

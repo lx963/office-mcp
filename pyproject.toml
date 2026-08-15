@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "office-mcp"
-version = "0.1.0"
-description = "A safe local MCP server for automating Microsoft Word through Windows COM."
+version = "0.2.0"
+description = "A safe local MCP server for automating WPS Writer, Microsoft Word, and PowerPoint through Windows COM."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -42,10 +42,9 @@ packages = ["src/office_mcp"]
 addopts = "-q"
 testpaths = ["tests"]
 markers = [
-  "integration: requires an interactive Windows session with Microsoft Word installed",
+  "integration: requires an interactive Windows session with a supported Office application installed",
 ]
 
 [tool.coverage.run]
 source = ["office_mcp"]
 branch = true
-

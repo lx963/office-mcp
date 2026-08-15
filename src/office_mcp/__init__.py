@@ -1,4 +1,3 @@
-"""Local MCP automation for Microsoft Word."""
+"""Local MCP automation for WPS Writer, Microsoft Word, and PowerPoint."""
 
-__version__ = "0.1.0"
-
+__version__ = "0.2.0"

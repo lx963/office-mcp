@@ -1,4 +1,4 @@
-"""Microsoft Word COM implementation.
+"""Microsoft Word and WPS Writer COM implementation.
 
 This module is imported on every platform, but ``WordBackend`` is instantiated
 only inside the Windows STA worker. No COM proxy may leave that thread.
@@ -12,7 +12,7 @@ import json
 import logging
 import os
 import platform
-import time
+import re
 import uuid
 import winreg
 from dataclasses import dataclass
@@ -82,8 +82,8 @@ from .security import (
 
 LOGGER = logging.getLogger(__name__)
 
-# Word/Office enum values. Keeping these local avoids makepy-generated caches and
-# works with both 32-bit and 64-bit Office because Word is an out-of-process COM server.
+# Word-compatible enum values. Keeping these local avoids makepy-generated
+# caches and works across 32-bit and 64-bit out-of-process COM servers.
 WD_DO_NOT_SAVE_CHANGES = 0
 WD_SAVE_CHANGES = -1
 WD_ALERTS_NONE = 0
@@ -178,6 +178,67 @@ DEFAULT_BLOCKS = frozenset(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class _WordProvider:
+    name: str
+    progid: str
+    display_name: str
+    product_name: str
+    executable_name: str
+
+
+@dataclass(frozen=True, slots=True)
+class _ProviderRegistration:
+    provider: _WordProvider
+    registered: bool
+    version: str | None = None
+    product: str | None = None
+    office_platform: str | None = None
+    executable_path: str | None = None
+
+
+WPS_PROVIDER = _WordProvider(
+    name="wps",
+    progid="KWPS.Application",
+    display_name="WPS Writer",
+    product_name="WPS Office",
+    executable_name="wps.exe",
+)
+MICROSOFT_WORD_PROVIDER = _WordProvider(
+    name="microsoft_word",
+    progid="Word.Application",
+    display_name="Microsoft Word",
+    product_name="Microsoft Office",
+    executable_name="winword.exe",
+)
+
+# Product choice is deliberate: WPS wins whenever its dedicated COM class is
+# registered. Microsoft Word is used only when WPS is not registered.
+WORD_PROVIDERS = (WPS_PROVIDER, MICROSOFT_WORD_PROVIDER)
+WORD_PROVIDER_BY_NAME = {provider.name: provider for provider in WORD_PROVIDERS}
+
+
+def _server_executable(command: str) -> str | None:
+    match = re.match(r'\s*"?(.+?\.exe)"?(?:\s|$)', command, flags=re.IGNORECASE)
+    return match.group(1) if match else None
+
+
+def _choose_provider(
+    registrations: Iterable[_ProviderRegistration],
+    requested: str | None = None,
+) -> _WordProvider | None:
+    values = list(registrations)
+    if requested is not None:
+        provider = WORD_PROVIDER_BY_NAME.get(requested)
+        if provider is None:
+            raise ValueError(f"Unknown Word provider: {requested}")
+        return provider
+    for registration in values:
+        if registration.registered:
+            return registration.provider
+    return None
+
+
 @dataclass(slots=True)
 class _DocumentEntry:
     document_id: str
@@ -243,32 +304,48 @@ def _decode_cursor(cursor: str) -> dict[str, Any]:
 class WordBackend:
     """Word object model adapter. Instantiate and call only on an STA thread."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, provider: str | None = None) -> None:
         if os.name != "nt":
             raise WordUnavailableError("Office MCP requires Windows")
         try:
             import pythoncom
             import pywintypes
+            import win32api
             import win32com.client
         except ImportError as exc:  # pragma: no cover - dependency/install problem
             raise WordUnavailableError("pywin32 is not installed", detail=str(exc)) from exc
+        if provider is not None and provider not in WORD_PROVIDER_BY_NAME:
+            raise ValueError(f"Unknown Word provider: {provider}")
         self.pythoncom = pythoncom
         self.pywintypes = pywintypes
+        self.win32api = win32api
         self.win32com = win32com.client
+        self._provider_requested = provider
+        self._provider: _WordProvider | None = None
         self._app: Any | None = None
         self._app_owned = False
         self._documents: dict[str, _DocumentEntry] = {}
 
     # -- application and document lifecycle ---------------------------------
 
-    def _word_registration(self) -> tuple[bool, str | None, str | None, str | None]:
-        registered = False
-        version = product = office_platform = None
+    def _file_version(self, executable: str) -> str | None:
         try:
-            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, r"Word.Application\CLSID") as key:
-                registered = bool(winreg.QueryValueEx(key, None)[0])
-        except OSError:
-            pass
+            info = self.win32api.GetFileVersionInfo(executable, "\\")
+            parts = (
+                int(info["FileVersionMS"]) >> 16,
+                int(info["FileVersionMS"]) & 0xFFFF,
+                int(info["FileVersionLS"]) >> 16,
+                int(info["FileVersionLS"]) & 0xFFFF,
+            )
+            return ".".join(str(part) for part in parts)
+        except Exception:
+            for part in reversed(Path(executable).parts):
+                if re.fullmatch(r"\d+(?:\.\d+){2,3}", part):
+                    return part
+        return None
+
+    def _microsoft_office_metadata(self) -> tuple[str | None, str | None, str | None]:
+        version = product = office_platform = None
         try:
             with winreg.OpenKey(
                 winreg.HKEY_LOCAL_MACHINE,
@@ -279,7 +356,70 @@ class WordBackend:
                 office_platform = winreg.QueryValueEx(key, "Platform")[0]
         except OSError:
             pass
-        return registered, version, product, office_platform
+        return version, product, office_platform
+
+    def _provider_registration(self, provider: _WordProvider) -> _ProviderRegistration:
+        for office_platform, registry_view in (
+            ("x64", winreg.KEY_WOW64_64KEY),
+            ("x86", winreg.KEY_WOW64_32KEY),
+        ):
+            try:
+                with winreg.OpenKey(
+                    winreg.HKEY_CLASSES_ROOT,
+                    rf"{provider.progid}\CLSID",
+                    0,
+                    winreg.KEY_READ | registry_view,
+                ) as key:
+                    clsid = str(winreg.QueryValueEx(key, None)[0])
+                with winreg.OpenKey(
+                    winreg.HKEY_CLASSES_ROOT,
+                    rf"CLSID\{clsid}\LocalServer32",
+                    0,
+                    winreg.KEY_READ | registry_view,
+                ) as key:
+                    command = str(winreg.QueryValueEx(key, None)[0])
+            except OSError:
+                continue
+            executable = _server_executable(command)
+            if executable is None or Path(executable).name.lower() != provider.executable_name:
+                # Some WPS installations register a compatibility Word CLSID in
+                # the 32-bit view. It must not be reported as Microsoft Word.
+                continue
+            version = self._file_version(executable)
+            product = provider.product_name
+            detected_platform = office_platform
+            if provider is MICROSOFT_WORD_PROVIDER:
+                office_version, office_product, configured_platform = (
+                    self._microsoft_office_metadata()
+                )
+                version = office_version or version
+                product = office_product or product
+                detected_platform = configured_platform or detected_platform
+            return _ProviderRegistration(
+                provider=provider,
+                registered=True,
+                version=version,
+                product=product,
+                office_platform=detected_platform,
+                executable_path=executable,
+            )
+        return _ProviderRegistration(provider=provider, registered=False)
+
+    def _provider_registrations(self) -> list[_ProviderRegistration]:
+        return [self._provider_registration(provider) for provider in WORD_PROVIDERS]
+
+    def _select_provider(
+        self,
+        registrations: Iterable[_ProviderRegistration] | None = None,
+    ) -> _WordProvider | None:
+        if self._provider is None:
+            values = list(registrations) if registrations is not None else self._provider_registrations()
+            self._provider = _choose_provider(values, self._provider_requested)
+        return self._provider
+
+    def _application_name(self) -> str:
+        provider = self._provider or self._select_provider()
+        return provider.display_name if provider is not None else "Word-compatible application"
 
     def _attach_running_app(self) -> Any | None:
         if self._app is not None:
@@ -289,11 +429,14 @@ class WordBackend:
             except Exception:
                 self._app = None
                 self._app_owned = False
+        provider = self._select_provider()
+        if provider is None:
+            return None
         try:
             # win32com's helper performs the required IUnknown -> IDispatch
             # query. Wrapping pythoncom.GetActiveObject directly fails on some
             # pywin32 versions because the returned PyIUnknown has no type info.
-            self._app = self.win32com.GetActiveObject("Word.Application")
+            self._app = self.win32com.GetActiveObject(provider.progid)
             self._app_owned = False
             return self._app
         except Exception:
@@ -301,18 +444,28 @@ class WordBackend:
 
     def _get_app(self, *, create: bool) -> Any:
         app = self._attach_running_app()
+        provider = self._select_provider()
+        if provider is None:
+            raise WordUnavailableError(
+                "Neither WPS Writer nor Microsoft Word is registered for COM automation"
+            )
         if app is None and create:
             try:
-                app = self.win32com.DispatchEx("Word.Application")
+                app = self.win32com.DispatchEx(provider.progid)
             except Exception as exc:
                 raise WordUnavailableError(
-                    "Microsoft Word could not be started", detail=self._com_message(exc)
+                    f"{provider.display_name} could not be started",
+                    detail=self._com_message(exc),
                 ) from exc
-            app.Visible = True
             self._app = app
             self._app_owned = True
         if app is None:
-            raise WordUnavailableError("Microsoft Word is not currently running")
+            raise WordUnavailableError(f"{provider.display_name} is not currently running")
+        if create:
+            try:
+                app.Visible = True
+            except Exception as exc:
+                raise self._translate_com_error(exc, "show the application") from exc
         return app
 
     def _com_message(self, exc: BaseException) -> str:
@@ -320,15 +473,16 @@ class WordBackend:
             hresult = getattr(exc, "hresult", None)
             text = getattr(exc, "strerror", None) or str(exc)
             if hresult in (-2147418111, -2147417846):
-                return f"Word is busy or displaying a modal dialog: {text}"
+                return f"{self._application_name()} is busy or displaying a modal dialog: {text}"
             return text
         return str(exc)
 
     def _translate_com_error(self, exc: BaseException, action: str) -> COMOperationError:
         message = self._com_message(exc)
+        name = self._application_name()
         if "busy" in message.lower() or "modal" in message.lower():
-            return WordBusyError(f"Word could not {action}", detail=message)
-        return COMOperationError(f"Word could not {action}", detail=message)
+            return WordBusyError(f"{name} could not {action}", detail=message)
+        return COMOperationError(f"{name} could not {action}", detail=message)
 
     def _document_path(self, doc: Any) -> str | None:
         try:
@@ -367,7 +521,9 @@ class WordBackend:
         try:
             doc = app.ActiveDocument
         except Exception as exc:
-            raise DocumentNotFoundError("Word has no active document") from exc
+            raise DocumentNotFoundError(
+                f"{self._application_name()} has no active document"
+            ) from exc
         return self._register_document(doc)
 
     def _entry(self, document_id: str) -> _DocumentEntry:
@@ -444,7 +600,26 @@ class WordBackend:
         )
 
     def status(self) -> WordStatus:
-        registered, version, product, office_platform = self._word_registration()
+        registrations = self._provider_registrations()
+        provider = self._select_provider(registrations)
+        available = [
+            registration.provider.name
+            for registration in registrations
+            if registration.registered
+        ]
+        selected_registration = next(
+            (
+                registration
+                for registration in registrations
+                if provider is not None and registration.provider.name == provider.name
+            ),
+            None,
+        )
+        version = selected_registration.version if selected_registration else None
+        product = selected_registration.product if selected_registration else None
+        office_platform = (
+            selected_registration.office_platform if selected_registration else None
+        )
         app = self._attach_running_app()
         active_id = active_name = None
         if app is not None:
@@ -457,17 +632,23 @@ class WordBackend:
                 pass
         return WordStatus(
             supported_platform=platform.system() == "Windows",
-            word_registered=registered,
+            word_registered=bool(available),
             word_running=app is not None,
+            word_provider=provider.name if provider is not None else None,
+            available_word_providers=available,
             word_version=version,
             office_product=product,
             office_platform=office_platform,
             active_document_id=active_id,
             active_document_name=active_name,
             message=(
-                "Word is ready"
-                if registered
-                else "Microsoft Word is not registered for COM automation"
+                f"{provider.display_name} is ready"
+                if app is not None and provider is not None
+                else (
+                    f"{provider.display_name} is registered for COM automation"
+                    if provider is not None
+                    else "Neither WPS Writer nor Microsoft Word is registered for COM automation"
+                )
             ),
         )
 
@@ -638,9 +819,13 @@ class WordBackend:
             selection = self._get_app(create=False).Selection
             try:
                 if self._document_key(selection.Document) != self._document_key(doc):
-                    raise ValidationError("The Word selection belongs to a different document")
+                    raise ValidationError(
+                        f"The {self._application_name()} selection belongs to a different document"
+                    )
             except AttributeError as exc:
-                raise ValidationError("Word has no text selection") from exc
+                raise ValidationError(
+                    f"{self._application_name()} has no text selection"
+                ) from exc
             return selection.Range.Duplicate
         if isinstance(selector, RangeSelector):
             return self._range_from_locator(entry, selector.locator)
@@ -1349,7 +1534,11 @@ class WordBackend:
                     if applied:
                         entry.document.Undo(1)
                 except Exception:
-                    LOGGER.exception("Failed to roll back Word edit batch %s", batch_id)
+                    LOGGER.exception(
+                        "Failed to roll back %s edit batch %s",
+                        self._application_name(),
+                        batch_id,
+                    )
             if isinstance(exc, (ValidationError, DocumentReadOnlyError)):
                 raise
             raise self._translate_com_error(exc, "apply the edit batch") from exc
@@ -1455,6 +1644,7 @@ class WordBackend:
         confirm_destructive: bool = False,
     ) -> CloseResult:
         entry = self._entry(document_id)
+        closed_document_id = entry.document_id
         doc = entry.document
         if disposition not in {"require_clean", "save", "discard"}:
             raise ValidationError("disposition must be require_clean, save, or discard")
@@ -1477,21 +1667,38 @@ class WordBackend:
                 doc.Close(SaveChanges=WD_DO_NOT_SAVE_CHANGES)
         except Exception as exc:
             raise self._translate_com_error(exc, "close the document") from exc
-        self._documents.pop(entry.document_id, None)
+        self._documents.pop(closed_document_id, None)
+
+        # WPS is more sensitive than Word to a document proxy surviving an
+        # immediate application Quit. Drop our last proxy before asking the
+        # server-owned application to exit, especially when callers close and
+        # reopen a document in the same worker process.
+        entry.document = None
+        doc = None
 
         application_quit = False
         app = self._app
+        provider = self._provider
         if self._app_owned and app is not None:
             try:
                 if int(app.Documents.Count) == 0:
-                    app.Quit(SaveChanges=WD_DO_NOT_SAVE_CHANGES)
-                    self._app = None
-                    self._app_owned = False
-                    application_quit = True
+                    if provider is not None and provider.name == WPS_PROVIDER.name:
+                        # Keep a server-owned WPS instance for this worker's
+                        # lifetime. Its ROT entry is removed asynchronously on
+                        # Quit, so closing and immediately reopening otherwise
+                        # races a stale COM proxy.
+                        app.Visible = False
+                    else:
+                        app.Quit(SaveChanges=WD_DO_NOT_SAVE_CHANGES)
+                        self._app = None
+                        self._app_owned = False
+                        application_quit = True
             except Exception:
                 pass
+        if application_quit:
+            app = None
         return CloseResult(
-            document_id=entry.document_id,
+            document_id=closed_document_id,
             closed=True,
             application_quit=application_quit,
         )
@@ -1529,9 +1736,15 @@ class WordBackend:
             try:
                 unsaved = any(not bool(app.Documents(index).Saved) for index in range(1, int(app.Documents.Count) + 1))
                 if int(app.Documents.Count) == 0 or not unsaved:
+                    for entry in self._documents.values():
+                        entry.document = None
+                    self._documents.clear()
                     app.Quit(SaveChanges=WD_DO_NOT_SAVE_CHANGES)
             except Exception:
-                LOGGER.debug("Leaving the server-owned Word instance open during shutdown")
+                LOGGER.debug(
+                    "Leaving the server-owned %s instance open during shutdown",
+                    self._application_name(),
+                )
         self._documents.clear()
         self._app = None
         self._app_owned = False

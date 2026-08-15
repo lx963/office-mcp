@@ -27,12 +27,28 @@ class WordUnavailableError(OfficeMCPError):
     code = "word_unavailable"
 
 
+class PowerPointUnavailableError(OfficeMCPError):
+    code = "powerpoint_unavailable"
+
+
+class FeatureUnavailableError(OfficeMCPError):
+    code = "feature_unavailable"
+
+
 class DocumentNotFoundError(OfficeMCPError):
     code = "document_not_found"
 
 
 class DocumentReadOnlyError(OfficeMCPError):
     code = "document_read_only"
+
+
+class PresentationNotFoundError(OfficeMCPError):
+    code = "presentation_not_found"
+
+
+class PresentationReadOnlyError(OfficeMCPError):
+    code = "presentation_read_only"
 
 
 class StaleSnapshotError(OfficeMCPError):
@@ -51,3 +67,11 @@ class WordBusyError(OfficeMCPError):
 class COMOperationError(OfficeMCPError):
     code = "com_operation_failed"
 
+
+class PowerPointBusyError(OfficeMCPError):
+    code = "powerpoint_busy"
+    retryable = True
+
+
+class PartialApplyError(OfficeMCPError):
+    code = "partial_apply"

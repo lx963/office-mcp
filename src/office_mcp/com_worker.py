@@ -1,4 +1,4 @@
-"""A single-apartment worker that owns every Word COM proxy."""
+"""A single-apartment worker that owns every Office COM proxy."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Any, Callable, Generic, TypeVar
 
-from .errors import WordUnavailableError
+from .errors import OfficeMCPError, WordUnavailableError
 
 LOGGER = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -26,8 +26,16 @@ class _Request(Generic[T]):
 class ComWorker:
     """Own a backend and all its COM references on one STA thread."""
 
-    def __init__(self, backend_factory: Callable[[], Any]) -> None:
+    def __init__(
+        self,
+        backend_factory: Callable[[], Any],
+        *,
+        product_name: str = "Word",
+        unavailable_error: type[OfficeMCPError] = WordUnavailableError,
+    ) -> None:
         self._backend_factory = backend_factory
+        self._product_name = product_name
+        self._unavailable_error = unavailable_error
         self._queue: queue.Queue[_Request[Any] | None] = queue.Queue()
         self._thread: threading.Thread | None = None
         self._start_lock = threading.Lock()
@@ -43,17 +51,21 @@ class ComWorker:
             if self._thread and self._thread.is_alive():
                 return
             if self._closed:
-                raise WordUnavailableError("The Word COM worker has already been closed")
+                raise self._unavailable_error(
+                    f"The {self._product_name} COM worker has already been closed"
+                )
             self._thread = threading.Thread(
                 target=self._run,
-                name="office-mcp-word-sta",
+                name=f"office-mcp-{self._product_name.lower()}-sta",
                 daemon=True,
             )
             self._thread.start()
             if not self._ready.wait(timeout=15):
-                raise WordUnavailableError("Timed out while starting the Word COM worker")
+                raise self._unavailable_error(
+                    f"Timed out while starting the {self._product_name} COM worker"
+                )
             if self._startup_error:
-                raise WordUnavailableError(
+                raise self._unavailable_error(
                     "Unable to initialize Windows COM",
                     detail=str(self._startup_error),
                 )
@@ -93,7 +105,7 @@ class ComWorker:
                 try:
                     backend.shutdown()
                 except Exception:
-                    LOGGER.exception("Word backend shutdown failed")
+                    LOGGER.exception("%s backend shutdown failed", self._product_name)
             if pythoncom is not None:
                 pythoncom.CoUninitialize()
 
@@ -117,4 +129,3 @@ class ComWorker:
         if self._thread and self._thread.is_alive():
             self._queue.put(None)
             self._thread.join(timeout=10)
-

@@ -20,4 +20,6 @@ async def test_cli_server_lists_tools_over_real_stdio() -> None:
     assert "word_status" in names
     assert "word_apply_edits" in names
     assert "word_export_pdf" in names
-
+    assert "powerpoint_status" in names
+    assert "powerpoint_apply_edits" in names
+    assert "powerpoint_export_pdf" in names
