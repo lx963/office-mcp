@@ -245,6 +245,7 @@ class _DocumentEntry:
     document: Any
     owned_by_server: bool
     server_revision: int = 0
+    acknowledged_snapshot: str | None = None
     last_batch_id: str | None = None
     last_batch_snapshot: str | None = None
 
@@ -586,8 +587,18 @@ class WordBackend:
         digest.update(repr(structure).encode("ascii"))
         return digest.hexdigest()
 
-    def _document_ref(self, entry: _DocumentEntry) -> DocumentRef:
+    def _document_ref(
+        self,
+        entry: _DocumentEntry,
+        *,
+        snapshot_token: str | None = None,
+    ) -> DocumentRef:
         doc = entry.document
+        token = (
+            snapshot_token
+            if snapshot_token is not None
+            else self._snapshot_token(entry)
+        )
         return DocumentRef(
             document_id=entry.document_id,
             name=str(doc.Name),
@@ -596,8 +607,45 @@ class WordBackend:
             read_only=bool(doc.ReadOnly),
             saved=bool(doc.Saved),
             owned_by_server=entry.owned_by_server,
-            snapshot_token=self._snapshot_token(entry),
+            snapshot_token=token,
         )
+
+    def _acknowledge_snapshot(
+        self,
+        entry: _DocumentEntry,
+        snapshot_token: str | None = None,
+    ) -> str:
+        token = (
+            snapshot_token
+            if snapshot_token is not None
+            else self._snapshot_token(entry)
+        )
+        entry.acknowledged_snapshot = token
+        return token
+
+    def _validate_snapshot(
+        self,
+        entry: _DocumentEntry,
+        snapshot_token: str | None,
+    ) -> str:
+        current_snapshot = self._snapshot_token(entry)
+        expected_snapshot = (
+            snapshot_token
+            if snapshot_token is not None
+            else entry.acknowledged_snapshot
+        )
+        if expected_snapshot is None:
+            raise StaleSnapshotError(
+                "No acknowledged snapshot is available for this document; "
+                "read it first or supply snapshot_token"
+            )
+        if expected_snapshot != current_snapshot:
+            raise StaleSnapshotError(
+                "Document changed after the acknowledged snapshot; "
+                "read it again or supply the latest snapshot_token"
+            )
+        entry.acknowledged_snapshot = current_snapshot
+        return current_snapshot
 
     def status(self) -> WordStatus:
         registrations = self._provider_registrations()
@@ -677,7 +725,9 @@ class WordBackend:
             existing = self._document_path(doc)
             if existing and os.path.normcase(str(Path(existing).resolve(strict=False))) == normalized:
                 doc.Activate()
-                return self._document_ref(self._register_document(doc))
+                entry = self._register_document(doc)
+                token = self._acknowledge_snapshot(entry)
+                return self._document_ref(entry, snapshot_token=token)
 
         old_security = None
         try:
@@ -700,7 +750,9 @@ class WordBackend:
                     app.AutomationSecurity = old_security
                 except Exception:
                     pass
-        return self._document_ref(self._register_document(doc))
+        entry = self._register_document(doc)
+        token = self._acknowledge_snapshot(entry)
+        return self._document_ref(entry, snapshot_token=token)
 
     def create_document(self, *, template_path: str | None = None) -> DocumentRef:
         app = self._get_app(create=True)
@@ -728,7 +780,9 @@ class WordBackend:
                     app.AutomationSecurity = old_security
                 except Exception:
                     pass
-        return self._document_ref(self._register_document(doc))
+        entry = self._register_document(doc)
+        token = self._acknowledge_snapshot(entry)
+        return self._document_ref(entry, snapshot_token=token)
 
     # -- locators, reads, and search -----------------------------------------
 
@@ -1097,7 +1151,8 @@ class WordBackend:
                     "include": sorted(requested),
                 }
             )
-        ref = self._document_ref(entry)
+        self._acknowledge_snapshot(entry, token)
+        ref = self._document_ref(entry, snapshot_token=token)
         try:
             page_count = int(doc.ComputeStatistics(WD_STATISTIC_PAGES))
             word_count = int(doc.ComputeStatistics(WD_STATISTIC_WORDS))
@@ -1175,8 +1230,9 @@ class WordBackend:
                     "ordinal": ordinal + len(visible),
                 }
             )
+        self._acknowledge_snapshot(entry, token)
         return FindResult(
-            document=self._document_ref(entry),
+            document=self._document_ref(entry, snapshot_token=token),
             matches=matches,
             next_cursor=next_cursor,
         )
@@ -1478,7 +1534,7 @@ class WordBackend:
         self,
         *,
         document_id: str,
-        snapshot_token: str,
+        snapshot_token: str | None = None,
         edits: list[Any],
         dry_run: bool = False,
         confirm_destructive: bool = False,
@@ -1489,9 +1545,7 @@ class WordBackend:
             raise ValidationError("A batch may contain at most 100 edit operations")
         entry = self._entry(document_id)
         self._require_writeable(entry)
-        current_snapshot = self._snapshot_token(entry)
-        if snapshot_token != current_snapshot:
-            raise StaleSnapshotError("Document changed after the supplied snapshot was issued")
+        current_snapshot = self._validate_snapshot(entry, snapshot_token)
 
         destructive = any(isinstance(edit, (DeleteRangeEdit, ReplaceTextEdit)) for edit in edits)
         if destructive and not dry_run and not confirm_destructive:
@@ -1511,7 +1565,7 @@ class WordBackend:
         ]
         if dry_run:
             return ApplyEditsResult(
-                document=self._document_ref(entry),
+                document=self._document_ref(entry, snapshot_token=current_snapshot),
                 dry_run=True,
                 changes=summaries,
             )
@@ -1548,9 +1602,10 @@ class WordBackend:
 
         entry.server_revision += 1
         entry.last_batch_id = batch_id
-        entry.last_batch_snapshot = self._snapshot_token(entry)
+        next_snapshot = self._acknowledge_snapshot(entry)
+        entry.last_batch_snapshot = next_snapshot
         return ApplyEditsResult(
-            document=self._document_ref(entry),
+            document=self._document_ref(entry, snapshot_token=next_snapshot),
             dry_run=False,
             batch_id=batch_id,
             changes=summaries,
@@ -1601,8 +1656,9 @@ class WordBackend:
             except Exception:
                 pass
         entry.server_revision += 1
+        next_snapshot = self._acknowledge_snapshot(entry)
         return SaveResult(
-            document=self._document_ref(entry),
+            document=self._document_ref(entry, snapshot_token=next_snapshot),
             path=str(target),
             format=format_name,
         )
@@ -1634,7 +1690,11 @@ class WordBackend:
             )
         except Exception as exc:
             raise self._translate_com_error(exc, f"export {target.name}") from exc
-        return ExportResult(document=self._document_ref(entry), output_path=str(target))
+        next_snapshot = self._acknowledge_snapshot(entry)
+        return ExportResult(
+            document=self._document_ref(entry, snapshot_token=next_snapshot),
+            output_path=str(target),
+        )
 
     def close_document(
         self,
@@ -1708,13 +1768,14 @@ class WordBackend:
         *,
         document_id: str,
         batch_id: str,
-        snapshot_token: str,
+        snapshot_token: str | None = None,
     ) -> UndoResult:
         entry = self._entry(document_id)
         self._require_writeable(entry)
         if entry.last_batch_id != batch_id:
             raise ValidationError("batch_id is not the most recent Office MCP edit batch")
-        if entry.last_batch_snapshot != snapshot_token or self._snapshot_token(entry) != snapshot_token:
+        current_snapshot = self._validate_snapshot(entry, snapshot_token)
+        if entry.last_batch_snapshot != current_snapshot:
             raise StaleSnapshotError(
                 "Document changed after this batch; refusing to undo a possible user edit"
             )
@@ -1726,7 +1787,11 @@ class WordBackend:
         entry.server_revision += 1
         entry.last_batch_id = None
         entry.last_batch_snapshot = None
-        return UndoResult(document=self._document_ref(entry), undone_batch_id=undone)
+        next_snapshot = self._acknowledge_snapshot(entry)
+        return UndoResult(
+            document=self._document_ref(entry, snapshot_token=next_snapshot),
+            undone_batch_id=undone,
+        )
 
     def shutdown(self) -> None:
         """Release COM references without taking ownership of user documents."""

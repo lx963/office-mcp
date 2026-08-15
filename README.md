@@ -130,13 +130,13 @@ PowerPoint 批次支持 `client_id`：同一批中先创建幻灯片或形状，
 
 1. `word_status` 检查选中的 Writer Provider。
 2. 列出、打开或创建文档，获取 `document_id`。
-3. `word_read_document` 分页读取，并保存 `snapshot_token` 和定位器。
-4. `word_apply_edits(dry_run=true)` 预览，再使用同一快照正式执行。
+3. `word_read_document` 分页读取，并保存定位器；服务会在当前 MCP 会话内记住最新的已确认快照。
+4. `word_apply_edits(dry_run=true)` 预览，再正式执行。首次可显式传入 `snapshot_token`；在 `open`、`create`、`read`、`find` 或成功写入后，连续编辑和撤销可省略该参数。若用户在 Word/WPS 中手工修改了文档，服务会拒绝使用旧的会话快照，需重新读取或显式传入最新 token。
 5. `word_save_document` 保存，`word_export_pdf` 导出，最后显式关闭。
 
 `word_*` 工具在 WPS Writer 与 Microsoft Word 中保持同一契约。WPS Writer 已注册时始终优先；仅在 WPS 未注册时使用 Microsoft Word。若 WPS 已注册但启动失败，服务器会报告错误而不会静默切换应用。
 
-编辑批次默认合并为一个撤销记录，并可通过 `word_undo_last_batch` 在没有外部改动时安全撤销。
+编辑批次默认合并为一个撤销记录，并可通过 `word_undo_last_batch` 在没有外部改动时安全撤销。会话快照仅在当前 MCP 进程内保存，服务重启后不会写入磁盘或文档属性。
 
 ## 安全边界
 

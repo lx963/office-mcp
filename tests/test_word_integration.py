@@ -36,7 +36,6 @@ def test_real_word_create_edit_save_export_and_close(tmp_path: Path) -> None:
         first = service.call_sync(
             "apply_edits",
             document_id=document_id,
-            snapshot_token=created.snapshot_token,
             edits=[
                 InsertTextEdit(
                     type="insert_text",
@@ -50,7 +49,6 @@ def test_real_word_create_edit_save_export_and_close(tmp_path: Path) -> None:
         second = service.call_sync(
             "apply_edits",
             document_id=document_id,
-            snapshot_token=first.document.snapshot_token,
             edits=[
                 InsertTableEdit(
                     type="insert_table",

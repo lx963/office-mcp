@@ -38,8 +38,15 @@ async def test_server_exposes_expected_tools() -> None:
     assert by_name["word_status"].annotations.read_only_hint is True
     assert by_name["word_save_document"].annotations.destructive_hint is True
     assert "snapshot_token" in by_name["word_apply_edits"].input_schema["properties"]
+    assert "snapshot_token" not in by_name["word_apply_edits"].input_schema.get(
+        "required", []
+    )
+    assert "snapshot_token" not in by_name["word_undo_last_batch"].input_schema.get(
+        "required", []
+    )
     assert by_name["powerpoint_status"].annotations.read_only_hint is True
     assert by_name["powerpoint_apply_edits"].annotations.destructive_hint is True
     assert "snapshot_token" in by_name["powerpoint_apply_edits"].input_schema["properties"]
+    assert "snapshot_token" in by_name["powerpoint_apply_edits"].input_schema["required"]
     edit_schema = by_name["powerpoint_apply_edits"].input_schema["properties"]["edits"]
     assert "items" in edit_schema

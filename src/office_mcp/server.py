@@ -44,11 +44,12 @@ LOGGER = logging.getLogger(__name__)
 mcp = MCPServer(
     "office-mcp",
     instructions=(
-        "Control the user's local WPS Writer, Microsoft Word, and PowerPoint applications. Read a document or "
-        "presentation before editing it and pass the latest snapshot_token to the matching apply "
-        "tool. Use dry_run and explicit destructive confirmation where required. Never claim an "
-        "output was saved unless the matching save, export, or render tool succeeded. Paths must "
-        "be explicit absolute local Windows paths."
+        "Control the user's local WPS Writer, Microsoft Word, and PowerPoint applications. Read a "
+        "document or presentation before editing it. Word/WPS remembers the latest acknowledged "
+        "snapshot for chained edits in the current MCP session; PowerPoint requires the latest "
+        "snapshot_token. Use dry_run and explicit destructive confirmation where required. Never "
+        "claim an output was saved unless the matching save, export, or render tool succeeded. "
+        "Paths must be explicit absolute local Windows paths."
     ),
 )
 service = WordService()
@@ -193,14 +194,16 @@ async def word_find(
     title="Apply a Word-compatible edit batch",
     description=(
         "Validate and apply up to 100 typed Word edits as one undo record. "
-        "The snapshot_token must come from the latest document result. Deletion and replacement "
-        "require confirm_destructive=true; dry_run previews without mutation."
+        "snapshot_token may be omitted after this MCP session has acknowledged the document through "
+        "open, create, read, find, or a successful write. External changes still require a fresh "
+        "read or an explicit latest token. Deletion and replacement require "
+        "confirm_destructive=true; dry_run previews without mutation."
     ),
     annotations=WRITE_UNDOABLE,
 )
 async def word_apply_edits(
-    snapshot_token: str,
     edits: list[EditOperation],
+    snapshot_token: str | None = None,
     document_id: str = "active",
     dry_run: bool = False,
     confirm_destructive: bool = False,
@@ -283,13 +286,14 @@ async def word_close_document(
     title="Undo the last Office MCP batch",
     description=(
         "Undo only the most recent Office MCP batch when both its batch ID and post-edit "
-        "snapshot token still match. Refuses to undo after intervening user edits."
+        "snapshot still match. snapshot_token may be omitted when the session baseline is current. "
+        "Refuses to undo after intervening user edits."
     ),
     annotations=WRITE_UNDOABLE,
 )
 async def word_undo_last_batch(
     batch_id: str,
-    snapshot_token: str,
+    snapshot_token: str | None = None,
     document_id: str = "active",
 ) -> UndoResult:
     return await _call(

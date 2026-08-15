@@ -109,7 +109,6 @@ def test_wps_full_word_contract(tmp_path: Path) -> None:
             "undo_last_batch",
             document_id=document_id,
             batch_id=undo_batch.batch_id,
-            snapshot_token=undo_batch.document.snapshot_token,
         )
         assert undone.undone_batch_id == undo_batch.batch_id
         assert not service.call_sync(
